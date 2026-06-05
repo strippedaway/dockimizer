@@ -9,10 +9,14 @@ final class DockClickMonitor {
 
     var isRunning: Bool { eventTap != nil }
 
-    // Set when we act on a click; cleared on the next fresh click (clickState=1).
-    // Used to swallow the second mouseDown of a double-click without re-querying the hit tester
-    // (the Dock may have reflowed after a minimize animation, making the hit test unreliable).
-    private var lastActionID: String?
+    // Tracks what the previous click did so the second mouseDown of a double-click can
+    // "complete" the intended action rather than being blindly swallowed.
+    // Cleared on every fresh click (clickState=1) and on every click-2 handling.
+    private enum LastAction {
+        case minimizedOne(bundleID: String)
+        case restoredAll
+    }
+    private var lastAction: LastAction?
 
     private let geometry = DockGeometry()
     private let hitTester = DockAXHitTest()
@@ -75,36 +79,42 @@ final class DockClickMonitor {
         let point = event.location
         guard geometry.isInDockRegion(point: point) else { return event }
 
-        // Second click of a double-click: swallow only if we acted on the first.
+        // Second click of a double-click: complete the action started by click 1.
         // Checked before hit-testing because the Dock may have reflowed after a minimize
         // animation (new minimized icon shifts positions), making hit test unreliable here.
         let clickState = event.getIntegerValueField(.mouseEventClickState)
         if clickState >= 2 {
-            if lastActionID != nil {
-                NSLog("[Dockimizer] double-click second tap — swallowing")
-                lastActionID = nil
+            defer { lastAction = nil }
+            switch lastAction {
+            case .minimizedOne(let bundleID):
+                NSLog("[Dockimizer] double-click — minimizing remaining windows of %@", bundleID)
+                minimizer.minimizeAllWindows(bundleID: bundleID)
                 return nil
+            case .restoredAll:
+                NSLog("[Dockimizer] double-click after restore — swallowing")
+                return nil
+            case nil:
+                return event
             }
-            return event
         }
 
         // Fresh click: clear state from any previous action before processing.
-        lastActionID = nil
+        lastAction = nil
 
         guard let clickedID = hitTester.bundleID(at: point) else { return event }
         let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         NSLog("[Dockimizer] clicked=%@ frontmost=%@", clickedID, frontID)
 
         // Non-frontmost app clicked.
-        // macOS 16 Dock no longer auto-restores minimized windows on icon click,
-        // so restore via AX then pass through to let the Dock handle activation.
+        // Restore windows via AX (synchronous, completes before Dock processes the event),
+        // then pass through so the Dock handles app activation.
         guard clickedID == frontID else {
             if minimizer.allWindowsMinimized(bundleID: clickedID) {
                 NSLog("[Dockimizer] restoring non-frontmost %@", clickedID)
                 minimizer.restoreAllMinimized(bundleID: clickedID)
-                lastActionID = clickedID
+                lastAction = .restoredAll
             }
-            return event  // pass through — Dock activates the app
+            return event
         }
 
         // Frontmost app, no standard windows → pass through (Finder opens new window, etc.)
@@ -117,14 +127,14 @@ final class DockClickMonitor {
         if minimizer.allWindowsMinimized() {
             NSLog("[Dockimizer] restoring all windows")
             minimizer.restoreAllMinimized()
-            lastActionID = clickedID
+            lastAction = .restoredAll
             return nil
         }
 
-        // Visible focused window → minimize it; repeat until all minimized, then restore fires
+        // Visible focused window → minimize it
         NSLog("[Dockimizer] minimizing focused window")
         minimizer.minimizeFrontKeyWindow()
-        lastActionID = clickedID
+        lastAction = .minimizedOne(bundleID: clickedID)
         return nil
     }
 }

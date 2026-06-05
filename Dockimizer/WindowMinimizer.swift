@@ -25,6 +25,13 @@ final class WindowMinimizer {
         restore(for: app(bundleID))
     }
 
+    func minimizeAllWindows(bundleID: String) {
+        guard let a = app(bundleID) else { return }
+        standardWindows(of: a)
+            .filter { !isMinimized($0) }
+            .forEach { minimize($0) }
+    }
+
     func minimizeFrontKeyWindow() {
         guard let a = frontApp() else { return }
         let el = AXUIElementCreateApplication(a.processIdentifier)
@@ -51,25 +58,29 @@ final class WindowMinimizer {
     }
 
     private func restore(for app: NSRunningApplication?) {
-        standardWindows(of: app)
-            .filter { isMinimized($0) }
-            .forEach { AXUIElementSetAttributeValue($0, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+        let wins = standardWindows(of: app).filter { isMinimized($0) }
+        NSLog("[Dockimizer] restore: unminimizing %d windows", wins.count)
+        // setMinimized=false un-minimizes without stealing focus; the Dock click that
+        // triggered this call handles app activation via pass-through.
+        wins.forEach { AXUIElementSetAttributeValue($0, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
     }
 
-    // Only standard windows (AXSubrole = AXStandardWindow).
-    // This excludes Finder background windows, the desktop element, etc.
-    // "AXStandardWindow" is the only subrole a regular user-visible window has.
+    // Returns user-visible, minimizable windows.
+    // Inclusion list rather than exclusion: Finder's background/desktop element has an
+    // unreadable subrole — an exclusion list would pass it through, breaking Finder.
+    // AXDialog covers Safari and other apps that don't use AXStandardWindow.
     private func standardWindows(of app: NSRunningApplication?) -> [AXUIElement] {
         guard let app else { return [] }
         let el = AXUIElementCreateApplication(app.processIdentifier)
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, kAXWindowsAttribute as CFString, &ref) == .success,
               let all = ref as? [AXUIElement] else { return [] }
+        let included: Set<String> = ["AXStandardWindow", "AXDialog"]
         return all.filter { window in
             var r: CFTypeRef?
             guard AXUIElementCopyAttributeValue(window, "AXSubrole" as CFString, &r) == .success,
                   let sub = r as? String else { return false }
-            return sub == "AXStandardWindow"
+            return included.contains(sub)
         }
     }
 

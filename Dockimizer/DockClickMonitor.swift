@@ -9,6 +9,11 @@ final class DockClickMonitor {
 
     var isRunning: Bool { eventTap != nil }
 
+    // Set when we act on a click; cleared on the next fresh click (clickState=1).
+    // Used to swallow the second mouseDown of a double-click without re-querying the hit tester
+    // (the Dock may have reflowed after a minimize animation, making the hit test unreliable).
+    private var lastActionID: String?
+
     private let geometry = DockGeometry()
     private let hitTester = DockAXHitTest()
     private let minimizer = WindowMinimizer()
@@ -68,48 +73,59 @@ final class DockClickMonitor {
     // Called by the C tap callback on the main run loop
     func handleMouseDown(event: CGEvent) -> CGEvent? {
         let point = event.location
-
         guard geometry.isInDockRegion(point: point) else { return event }
-        NSLog("[Dockimizer] dock-region click at (%.1f, %.1f)", point.x, point.y)
 
-        guard let clickedID = hitTester.bundleID(at: point) else {
-            NSLog("[Dockimizer] AX hit-test returned nil — no bundle ID found at click point")
+        // Second click of a double-click: swallow only if we acted on the first.
+        // Checked before hit-testing because the Dock may have reflowed after a minimize
+        // animation (new minimized icon shifts positions), making hit test unreliable here.
+        let clickState = event.getIntegerValueField(.mouseEventClickState)
+        if clickState >= 2 {
+            if lastActionID != nil {
+                NSLog("[Dockimizer] double-click second tap — swallowing")
+                lastActionID = nil
+                return nil
+            }
             return event
         }
 
-        let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "<nil>"
+        // Fresh click: clear state from any previous action before processing.
+        lastActionID = nil
+
+        guard let clickedID = hitTester.bundleID(at: point) else { return event }
+        let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         NSLog("[Dockimizer] clicked=%@ frontmost=%@", clickedID, frontID)
 
-        guard clickedID == frontID else { return event }
+        // Non-frontmost app clicked.
+        // macOS 16 Dock no longer auto-restores minimized windows on icon click,
+        // so restore via AX then pass through to let the Dock handle activation.
+        guard clickedID == frontID else {
+            if minimizer.allWindowsMinimized(bundleID: clickedID) {
+                NSLog("[Dockimizer] restoring non-frontmost %@", clickedID)
+                minimizer.restoreAllMinimized(bundleID: clickedID)
+                lastActionID = clickedID
+            }
+            return event  // pass through — Dock activates the app
+        }
 
-        // Let Finder handle its own dock click when it has no open windows
-        // (dock click with no windows = open a new Finder window, which we should not swallow)
-        if clickedID == "com.apple.finder", !finderHasOpenWindows() {
-            NSLog("[Dockimizer] Finder has no windows — passing click through")
+        // Frontmost app, no standard windows → pass through (Finder opens new window, etc.)
+        guard minimizer.appHasMinimizableWindows() else {
+            NSLog("[Dockimizer] no minimizable windows — passing through")
             return event
         }
 
-        // If the key window is already minimized, pass through so the dock restores it.
-        // (After an AX minimize, frontmostApplication stays the same app, so without this
-        // check we'd intercept the restore click and try to minimize again.)
-        if minimizer.frontKeyWindowIsMinimized() {
-            NSLog("[Dockimizer] window already minimized — passing through to restore")
-            return event
+        // All windows minimized → restore
+        if minimizer.allWindowsMinimized() {
+            NSLog("[Dockimizer] restoring all windows")
+            minimizer.restoreAllMinimized()
+            lastActionID = clickedID
+            return nil
         }
 
-        NSLog("[Dockimizer] MATCH — minimizing")
+        // Visible focused window → minimize it; repeat until all minimized, then restore fires
+        NSLog("[Dockimizer] minimizing focused window")
         minimizer.minimizeFrontKeyWindow()
-        return nil  // swallow the click — Dock never sees it
-    }
-
-    private func finderHasOpenWindows() -> Bool {
-        guard let finder = NSRunningApplication
-            .runningApplications(withBundleIdentifier: "com.apple.finder").first else { return false }
-        let appEl = AXUIElementCreateApplication(finder.processIdentifier)
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &ref) == .success,
-              let windows = ref as? [AXUIElement] else { return false }
-        return !windows.isEmpty
+        lastActionID = clickedID
+        return nil
     }
 }
 

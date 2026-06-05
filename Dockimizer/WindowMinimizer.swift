@@ -3,73 +3,88 @@ import ApplicationServices
 
 final class WindowMinimizer {
 
-    // Returns true if the frontmost app's key window is currently minimized.
-    // Used by DockClickMonitor to decide whether to swallow or pass through a click.
-    func frontKeyWindowIsMinimized() -> Bool {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
-        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    // MARK: - Public
 
-        // Try the focused window first
-        var winRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-           let win = winRef {
-            return isMinimized(win as! AXUIElement)
-        }
+    func appHasMinimizableWindows() -> Bool {
+        !standardWindows(of: frontApp()).isEmpty
+    }
 
-        // No focused window (kAXErrorNoValue = all windows minimized).
-        // Check first window in the list.
-        var windowsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let windows = windowsRef as? [AXUIElement],
-              let first = windows.first else { return false }
-        return isMinimized(first)
+    func allWindowsMinimized() -> Bool {
+        allMinimized(for: frontApp())
+    }
+
+    func allWindowsMinimized(bundleID: String) -> Bool {
+        allMinimized(for: app(bundleID))
+    }
+
+    func restoreAllMinimized() {
+        restore(for: frontApp())
+    }
+
+    func restoreAllMinimized(bundleID: String) {
+        restore(for: app(bundleID))
     }
 
     func minimizeFrontKeyWindow() {
-        guard let app = NSWorkspace.shared.frontmostApplication else {
-            NSLog("[Dockimizer] Minimize: no frontmost app")
-            return
-        }
-        NSLog("[Dockimizer] Minimize: targeting pid=%d (%@)",
-              app.processIdentifier, app.bundleIdentifier ?? "?")
-
-        let appEl = AXUIElementCreateApplication(app.processIdentifier)
-
+        guard let a = frontApp() else { return }
+        let el = AXUIElementCreateApplication(a.processIdentifier)
         var winRef: CFTypeRef?
-        let focusResult = AXUIElementCopyAttributeValue(
-            appEl, kAXFocusedWindowAttribute as CFString, &winRef)
-
-        if focusResult == .success, let win = winRef {
-            minimize(win as! AXUIElement)
-            return
+        if AXUIElementCopyAttributeValue(el, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+           let win = winRef {
+            minimize(win as! AXUIElement); return
         }
-
-        NSLog("[Dockimizer] Minimize: kAXFocusedWindowAttribute result=%d — trying windows list",
-              focusResult.rawValue)
-        var windowsRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-           let windows = windowsRef as? [AXUIElement],
-           let first = windows.first {
+        if let first = standardWindows(of: a).first(where: { !isMinimized($0) }) {
             minimize(first)
-        } else {
-            NSLog("[Dockimizer] Minimize: no windows found")
         }
     }
 
-    private func minimize(_ window: AXUIElement) {
-        let result = AXUIElementSetAttributeValue(
-            window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
-        NSLog("[Dockimizer] Minimize: setAttributeValue(kAXMinimized) result=%d", result.rawValue)
-        if result != .success {
-            let r2 = AXUIElementPerformAction(window, "AXMinimize" as CFString)
-            NSLog("[Dockimizer] Minimize: performAction fallback result=%d", r2.rawValue)
+    // MARK: - Private helpers
+
+    private func frontApp() -> NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
+    private func app(_ id: String) -> NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: id).first
+    }
+
+    private func allMinimized(for app: NSRunningApplication?) -> Bool {
+        let wins = standardWindows(of: app)
+        return !wins.isEmpty && wins.allSatisfy { isMinimized($0) }
+    }
+
+    private func restore(for app: NSRunningApplication?) {
+        standardWindows(of: app)
+            .filter { isMinimized($0) }
+            .forEach { AXUIElementSetAttributeValue($0, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+    }
+
+    // Only standard windows (AXSubrole = AXStandardWindow).
+    // This excludes Finder background windows, the desktop element, etc.
+    // "AXStandardWindow" is the only subrole a regular user-visible window has.
+    private func standardWindows(of app: NSRunningApplication?) -> [AXUIElement] {
+        guard let app else { return [] }
+        let el = AXUIElementCreateApplication(app.processIdentifier)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXWindowsAttribute as CFString, &ref) == .success,
+              let all = ref as? [AXUIElement] else { return [] }
+        return all.filter { window in
+            var r: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(window, "AXSubrole" as CFString, &r) == .success,
+                  let sub = r as? String else { return false }
+            return sub == "AXStandardWindow"
         }
     }
 
     private func isMinimized(_ window: AXUIElement) -> Bool {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(
-            window, kAXMinimizedAttribute as CFString, &ref) == .success else { return false }
-        return (ref as? Bool) ?? false
+            window, kAXMinimizedAttribute as CFString, &ref) == .success,
+              let val = ref else { return false }
+        if let n = val as? NSNumber { return n.boolValue }
+        guard CFGetTypeID(val) == CFBooleanGetTypeID() else { return false }
+        return CFBooleanGetValue(unsafeBitCast(val, to: CFBoolean.self))
+    }
+
+    private func minimize(_ window: AXUIElement) {
+        let r = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+        if r != .success { AXUIElementPerformAction(window, "AXMinimize" as CFString) }
     }
 }

@@ -1,0 +1,34 @@
+name: Dockimizer
+options:
+  bundleIdPrefix: com.dockimizer
+  deploymentTarget:
+    macOS: "13.0"
+
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: com.dockimizer.app
+    SWIFT_VERSION: "5.9"
+    MACOSX_DEPLOYMENT_TARGET: "13.0"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_HARDENED_RUNTIME: YES
+    ENABLE_APP_SANDBOX: NO
+    CODE_SIGN_ENTITLEMENTS: Dockimizer/Dockimizer.entitlements
+    # Suppress -ObjC linker flag warning for pure Swift apps
+    OTHER_LDFLAGS: ""
+
+targets:
+  Dockimizer:
+    type: application
+    platform: macOS
+    sources:
+      - Dockimizer
+    info:
+      path: Dockimizer/Info.plist
+      properties:
+        LSUIElement: true
+        NSAccessibilityUsageDescription: "Dockimizer needs Accessibility access to detect dock clicks and minimize windows."
+        NSHighResolutionCapable: true
+        NSPrincipalClass: NSApplication
+    settings:
+      base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

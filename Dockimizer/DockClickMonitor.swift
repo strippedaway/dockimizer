@@ -29,10 +29,12 @@ final class DockClickMonitor {
         selfPtr = ptr
 
         eventTap = CGEvent.tapCreate(
-            tap: .cghidEventTap,
+            tap: .cgSessionEventTap,  // session level also sees clicks from Screen Sharing / remote control
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: CGEventMask(1 << CGEventType.leftMouseDown.rawValue),
+            eventsOfInterest: CGEventMask(1 << CGEventType.leftMouseDown.rawValue)
+                | CGEventMask(1 << CGEventType.leftMouseDragged.rawValue)
+                | CGEventMask(1 << CGEventType.leftMouseUp.rawValue),
             callback: tapCallback,
             userInfo: ptr
         )
@@ -74,68 +76,118 @@ final class DockClickMonitor {
         }
     }
 
-    // Called by the C tap callback on the main run loop
-    func handleMouseDown(event: CGEvent) -> CGEvent? {
+    // MARK: - Click handling
+    //
+    // Acts on mouse RELEASE, not press. Swallowing the mouseDown meant the Dock
+    // never saw a drag start, so an open app's icon could not be moved. Now the
+    // press always goes to the Dock, and the action runs on release only if the
+    // pointer stayed put and the press was short (a long press opens the Dock
+    // menu). The action is deferred a moment so the Dock finishes the click first.
+    //
+    // What to do is decided at PRESS time, from the window state then: the Dock's
+    // own handling of the click un-minimizes a window, so checking at release
+    // would read a "restore" click as "minimize" and the window would bounce back.
+    private enum Planned { case minimizeFocused, restoreFront, restoreBackground }
+
+    private struct Pending {
+        let bundleID: String
+        let start: CGPoint
+        let time: Date
+        let plan: Planned
+    }
+    private var pending: Pending?
+    private var swallowNextUp = false
+    private let dragThreshold: CGFloat = 5
+    private let longPress: TimeInterval = 0.45
+
+    func handle(type: CGEventType, event: CGEvent) -> CGEvent? {
+        switch type {
+        case .leftMouseDown:    return handleMouseDown(event: event)
+        case .leftMouseDragged: handleDragged(event: event); return event
+        case .leftMouseUp:      return handleMouseUp(event: event)
+        default:                return event
+        }
+    }
+
+    private func handleMouseDown(event: CGEvent) -> CGEvent? {
+        pending = nil
+        swallowNextUp = false
         let point = event.location
         guard geometry.isInDockRegion(point: point) else { return event }
 
-        // Second click of a double-click: complete the action started by click 1.
-        // Checked before hit-testing because the Dock may have reflowed after a minimize
-        // animation (new minimized icon shifts positions), making hit test unreliable here.
+        // Second press of a double-click: complete the action started by click 1.
+        // Swallowed (with its release) so the Dock doesn't undo it.
         let clickState = event.getIntegerValueField(.mouseEventClickState)
-        if clickState >= 2 {
-            defer { lastAction = nil }
-            switch lastAction {
+        if clickState >= 2, let last = lastAction {
+            lastAction = nil
+            switch last {
             case .minimizedOne(let bundleID):
                 NSLog("[Dockimizer] double-click — minimizing remaining windows of %@", bundleID)
                 minimizer.minimizeAllWindows(bundleID: bundleID)
-                return nil
             case .restoredAll:
                 NSLog("[Dockimizer] double-click after restore — swallowing")
-                return nil
-            case nil:
-                return event
             }
+            swallowNextUp = true
+            return nil
         }
-
-        // Fresh click: clear state from any previous action before processing.
         lastAction = nil
 
         guard let clickedID = hitTester.bundleID(at: point) else { return event }
         let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-        NSLog("[Dockimizer] clicked=%@ frontmost=%@", clickedID, frontID)
+        NSLog("[Dockimizer] press clicked=%@ frontmost=%@", clickedID, frontID)
+        let plan: Planned
+        if clickedID != frontID {
+            guard minimizer.allWindowsMinimized(bundleID: clickedID) else { return event }
+            plan = .restoreBackground
+        } else {
+            guard minimizer.appHasMinimizableWindows() else { return event }
+            plan = minimizer.allWindowsMinimized() ? .restoreFront : .minimizeFocused
+        }
+        pending = Pending(bundleID: clickedID, start: point, time: Date(), plan: plan)
+        return event   // always let the Dock see the press, so drags work
+    }
 
-        // Non-frontmost app clicked.
-        // Restore windows via AX (synchronous, completes before Dock processes the event),
-        // then pass through so the Dock handles app activation.
-        guard clickedID == frontID else {
-            if minimizer.allWindowsMinimized(bundleID: clickedID) {
-                NSLog("[Dockimizer] restoring non-frontmost %@", clickedID)
-                minimizer.restoreAllMinimized(bundleID: clickedID)
-                lastAction = .restoredAll
-            }
+    private func handleDragged(event: CGEvent) {
+        guard let p = pending else { return }
+        let d = hypot(event.location.x - p.start.x, event.location.y - p.start.y)
+        if d > dragThreshold {
+            NSLog("[Dockimizer] drag detected — leaving it to the Dock")
+            pending = nil
+        }
+    }
+
+    private func handleMouseUp(event: CGEvent) -> CGEvent? {
+        if swallowNextUp { swallowNextUp = false; return nil }
+        guard let p = pending else { return event }
+        pending = nil
+        let d = hypot(event.location.x - p.start.x, event.location.y - p.start.y)
+        guard d <= dragThreshold, Date().timeIntervalSince(p.time) < longPress else {
+            NSLog("[Dockimizer] moved or long press — no action")
             return event
         }
-
-        // Frontmost app, no standard windows → pass through (Finder opens new window, etc.)
-        guard minimizer.appHasMinimizableWindows() else {
-            NSLog("[Dockimizer] no minimizable windows — passing through")
-            return event
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.performClick(p)
         }
+        return event
+    }
 
-        // All windows minimized → restore
-        if minimizer.allWindowsMinimized() {
-            NSLog("[Dockimizer] restoring all windows")
-            minimizer.restoreAllMinimized()
+    private func performClick(_ p: Pending) {
+        let id = p.bundleID
+        switch p.plan {
+        case .restoreBackground:
+            NSLog("[Dockimizer] restoring non-frontmost %@", id)
+            minimizer.restoreAllMinimized(bundleID: id)
             lastAction = .restoredAll
-            return nil
+        case .restoreFront:
+            NSLog("[Dockimizer] restoring all windows of %@", id)
+            minimizer.restoreAllMinimized(bundleID: id)
+            lastAction = .restoredAll
+        case .minimizeFocused:
+            guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == id else { return }
+            NSLog("[Dockimizer] minimizing focused window")
+            minimizer.minimizeFrontKeyWindow()
+            lastAction = .minimizedOne(bundleID: id)
         }
-
-        // Visible focused window → minimize it
-        NSLog("[Dockimizer] minimizing focused window")
-        minimizer.minimizeFrontKeyWindow()
-        lastAction = .minimizedOne(bundleID: clickedID)
-        return nil
     }
 }
 
@@ -146,19 +198,17 @@ private func tapCallback(
     event: CGEvent,
     userInfo: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-    guard let ptr = userInfo else { return Unmanaged.passRetained(event) }
+    guard let ptr = userInfo else { return Unmanaged.passUnretained(event) }
     let monitor = Unmanaged<DockClickMonitor>.fromOpaque(ptr).takeUnretainedValue()
 
     // System disables tap after a slow callback; re-enable immediately
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         monitor.reenableTap()
-        return Unmanaged.passRetained(event)
+        return Unmanaged.passUnretained(event)
     }
 
-    guard type == .leftMouseDown else { return Unmanaged.passRetained(event) }
-
-    if let result = monitor.handleMouseDown(event: event) {
-        return Unmanaged.passRetained(result)
+    if let result = monitor.handle(type: type, event: event) {
+        return Unmanaged.passUnretained(result)
     }
     return nil
 }

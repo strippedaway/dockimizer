@@ -4,13 +4,13 @@ import ApplicationServices
 // Traverses the Dock process's Accessibility tree to identify which app icon
 // is under a given screen point, returning that app's bundle identifier.
 //
-// DockGeometry already confirmed the click is inside the dock region, so
-// hit-testing here only needs to match by the dock's primary axis (X for a
-// horizontal/bottom dock, Y for a left/right vertical dock). The Y gap between
-// the screen edge and the icon bounding boxes makes 2D hit-testing unreliable.
+// DockGeometry is only a coarse pre-filter: its strip also covers window content
+// when the Dock is auto-hidden or smaller than the strip. The click must therefore
+// match the icon's live frame on both axes, or clicking the bottom of a window
+// would minimize it.
 //
-// Coordinate note: AX position attributes use top-left origin;
-// CGEvent.location uses bottom-left (AppKit) origin. axFrame() handles the flip.
+// Coordinate note: AX positions and CGEvent.location both use Quartz coordinates
+// (top-left origin, Y increases downward), so no conversion is needed.
 final class DockAXHitTest {
 
     func bundleID(at point: CGPoint) -> String? {
@@ -43,7 +43,7 @@ final class DockAXHitTest {
 
             for item in items {
                 guard let frame = axFrame(of: item),
-                      primaryAxisContains(frame: frame, point: point, orientation: orientation),
+                      Self.iconContains(frame: frame, point: point, orientation: orientation),
                       let id = bundleIDFromElement(item)
                 else { continue }
 
@@ -57,15 +57,21 @@ final class DockAXHitTest {
         return nil
     }
 
-    // DockGeometry already confirmed we're in the dock region, so just check
-    // the relevant axis to identify which icon was clicked.
-    private func primaryAxisContains(frame: CGRect, point: CGPoint, orientation: String) -> Bool {
-        let padding: CGFloat = 4  // handle sub-pixel and magnification edges
+    // Along the dock, allow a little slack for sub-pixel and magnification edges.
+    // Across it, extend the icon only outward, over the gap to the screen edge, where
+    // the Dock also accepts clicks. Never extend inward: that is window content.
+    static func iconContains(frame: CGRect, point: CGPoint, orientation: String) -> Bool {
+        let padding: CGFloat = 4
+        let edgeGap: CGFloat = 24
+        let alongX = point.x >= frame.minX - padding && point.x <= frame.maxX + padding
+        let alongY = point.y >= frame.minY - padding && point.y <= frame.maxY + padding
         switch orientation {
-        case "left", "right":
-            return point.y >= frame.minY - padding && point.y <= frame.maxY + padding
+        case "left":
+            return alongY && point.x >= frame.minX - edgeGap && point.x <= frame.maxX
+        case "right":
+            return alongY && point.x >= frame.minX && point.x <= frame.maxX + edgeGap
         default:  // bottom
-            return point.x >= frame.minX - padding && point.x <= frame.maxX + padding
+            return alongX && point.y >= frame.minY && point.y <= frame.maxY + edgeGap
         }
     }
 
@@ -85,10 +91,7 @@ final class DockAXHitTest {
         guard AXValueGetValue(pv as! AXValue, .cgPoint, &pos),
               AXValueGetValue(sv as! AXValue, .cgSize, &size) else { return nil }
 
-        // AX top-left origin → AppKit/CGEvent bottom-left origin
-        let screenH = NSScreen.main?.frame.height ?? 0
-        return CGRect(x: pos.x, y: screenH - pos.y - size.height,
-                      width: size.width, height: size.height)
+        return CGRect(origin: pos, size: size)
     }
 
     private func dockOrientation() -> String {
